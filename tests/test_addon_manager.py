@@ -5,6 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import io
+import sys
+
+from blender_mcp import addon_manager
 from blender_mcp.addon_manager import (
     EXPECTED_ADDON_PROTOCOL_VERSION,
     get_bundled_addon_path,
@@ -230,3 +234,62 @@ def test_repeat_install_preserves_original_backup(tmp_path: Path):
     assert "USER LOCAL EDIT" in backup.read_text(encoding="utf-8"), (
         "repeat install clobbered the backup of the user's previous addon"
     )
+
+
+def _legacy_console(monkeypatch, encoding="cp1251"):
+    """Swap stdout for a console that cannot encode U+2192, like Windows'."""
+    buffer = io.BytesIO()
+    stream = io.TextIOWrapper(buffer, encoding=encoding, errors="strict", newline="")
+    monkeypatch.setattr(sys, "stdout", stream)
+    return buffer, stream
+
+
+def test_install_addon_survives_a_console_that_cannot_encode_arrows(
+    tmp_path: Path, monkeypatch
+):
+    """A completed install must not be reported as a failure.
+
+    The success message contains U+2192. On a Windows console using a legacy
+    codepage, printing it raised UnicodeEncodeError after the file had already
+    been copied, so the process died with exit code 1 despite having worked.
+    """
+    buffer, stream = _legacy_console(monkeypatch)
+
+    code = addon_manager.run_cli(["install-addon", "--addons-dir", str(tmp_path)])
+    stream.flush()
+    output = buffer.getvalue().decode("cp1251")
+
+    assert code == 0
+    assert "Installed Blender MCP addon" in output
+    # The arrow is downgraded rather than mangled or fatal.
+    assert "->" in output
+    assert "\u2192" not in output
+    assert (tmp_path / "blender_mcp.py").is_file()
+
+
+def test_addon_paths_output_is_console_safe(monkeypatch):
+    buffer, stream = _legacy_console(monkeypatch)
+
+    code = addon_manager.run_cli(["addon-paths"])
+    stream.flush()
+
+    assert code in (0, 1)  # 1 only when no Blender install exists on this machine
+    buffer.getvalue().decode("cp1251")  # must not raise
+
+
+def test_console_safe_leaves_text_alone_when_the_encoding_copes(monkeypatch):
+    buffer, _ = _legacy_console(monkeypatch, encoding="utf-8")
+
+    text = "Preferences \u2192 Add-ons"
+    assert addon_manager._console_safe(text) == text
+
+
+def test_console_safe_replaces_what_it_cannot_transliterate(monkeypatch):
+    buffer, _ = _legacy_console(monkeypatch, encoding="ascii")
+
+    # Cyrillic has no ASCII fallback entry, so it degrades to "?" instead of
+    # raising.
+    out = addon_manager._console_safe("path\u0414 \u2192 end")
+    assert "->" in out
+    assert "end" in out
+    out.encode("ascii")  # must not raise

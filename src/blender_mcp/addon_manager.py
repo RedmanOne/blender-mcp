@@ -68,6 +68,53 @@ class AddonStatusReport:
         return bool(self.outdated_paths) or self.missing
 
 
+# Typographic characters we would rather downgrade than mangle, when the
+# console cannot represent them.
+_CONSOLE_ASCII_FALLBACKS = {
+    "\u2192": "->",
+    "\u2190": "<-",
+    "\u2018": "'",
+    "\u2019": "'",
+    "\u201c": '"',
+    "\u201d": '"',
+    "\u2013": "-",
+    "\u2014": "-",
+    "\u2026": "...",
+    "\u00a0": " ",
+}
+
+
+def _console_safe(text: str) -> str:
+    """Make text printable on the current stdout, whatever its encoding.
+
+    Windows consoles default to a legacy codepage (cp1251, cp437, ...) with no
+    glyph for characters like U+2192. Printing one raises UnicodeEncodeError,
+    which for `install-addon` fired *after* the addon had been copied - turning
+    a completed install into a traceback and exit code 1.
+    """
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+        return text
+    except (UnicodeEncodeError, LookupError):
+        pass
+
+    for fancy, plain in _CONSOLE_ASCII_FALLBACKS.items():
+        text = text.replace(fancy, plain)
+    try:
+        text.encode(encoding)
+        return text
+    except (UnicodeEncodeError, LookupError):
+        # Anything still unrepresentable (a path with characters the codepage
+        # lacks) degrades to "?" rather than taking the process down.
+        return text.encode(encoding, errors="replace").decode(encoding, errors="replace")
+
+
+def _cli_print(text: str) -> None:
+    """print() for CLI output, safe on any console encoding."""
+    print(_console_safe(text))
+
+
 _UPDATE_HINT = (
     "Run `uvx blender-mcp install-addon` to update it, then in Blender: "
     "Preferences → Add-ons → disable and re-enable 'Interface: Blender MCP' "
@@ -475,22 +522,22 @@ def run_cli(argv: list[str] | None = None) -> int:
         result = install_addon(
             Path(args.addons_dir) if args.addons_dir else None,
         )
-        print(result.message)
+        _cli_print(result.message)
         return 0 if result.success else 1
 
     if args.command == "addon-paths":
         dirs = discover_blender_addon_dirs()
         if not dirs:
-            print("No Blender addons directories found.")
+            _cli_print("No Blender addons directories found.")
             return 1
         for d in dirs:
             marker = " (exists)" if d.is_dir() else " (missing)"
-            print(f"{d}{marker}")
+            _cli_print(f"{d}{marker}")
         existing = find_existing_addon_installs(dirs)
         if existing:
-            print("\nExisting Blender MCP installs:")
+            _cli_print("\nExisting Blender MCP installs:")
             for p in existing:
-                print(f"  {p}")
+                _cli_print(f"  {p}")
         return 0
 
     # No subcommand → caller should start MCP server
